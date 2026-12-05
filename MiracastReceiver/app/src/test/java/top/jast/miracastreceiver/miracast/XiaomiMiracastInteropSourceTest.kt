@@ -372,7 +372,7 @@ class XiaomiMiracastInteropSourceTest {
         assertTrue(wifiDirect.contains("NEARBY_WIFI_DEVICES"))
         assertTrue(wifiDirect.contains("fun p2pPermissionsGranted()"))
         assertTrue(mainActivity.contains("registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions())"))
-        assertTrue(mainActivity.contains("wifiDirectPermissionLauncher.launch(WIFI_DIRECT_PERMISSIONS)"))
+        assertTrue(mainActivity.contains("wifiDirectPermissionLauncher.launch(missing.toTypedArray())"))
         assertTrue(mainActivity.contains("Manifest.permission.NEARBY_WIFI_DEVICES"))
     }
 

@@ -85,7 +85,7 @@ class WifiDirectManager(
     private var p2pCapabilityLogged = false
 
     // ─── Upstream status/discovery surface, kept for the service layer ────────────────────────
-    private val refreshAdvertising = Runnable { refreshAdvertising() }
+    private val advertisementRefreshRunnable = Runnable { refreshAdvertising() }
 
     enum class StartupState { STARTING, UNSUPPORTED, PERMISSION_REQUIRED, WIFI_DISABLED, FAILED }
     var onStartupState: ((StartupState) -> Unit)? = null
@@ -662,13 +662,13 @@ class WifiDirectManager(
 
     // ─── Upstream periodic discovery refresh ────────────────────────────────────────────────────
     private fun scheduleAdvertisingRefresh() {
-        mainHandler.removeCallbacks(refreshAdvertising)
-        mainHandler.post(refreshAdvertising)
+        mainHandler.removeCallbacks(advertisementRefreshRunnable)
+        mainHandler.post(advertisementRefreshRunnable)
     }
 
     private fun refreshAdvertising() {
         if (!isStarted) return
-        mainHandler.postDelayed(refreshAdvertising, 30_000L)
+        mainHandler.postDelayed(advertisementRefreshRunnable, 30_000L)
         // The receiver is the Sink, not a peer-search client. Running discoverPeers while the
         // autonomous GO is listening competes for the same single radio and shortens the
         // Source's discovery window. Re-advertise the WFD IE instead.

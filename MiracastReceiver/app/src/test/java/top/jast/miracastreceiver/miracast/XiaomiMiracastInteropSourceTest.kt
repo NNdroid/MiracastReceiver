@@ -136,14 +136,15 @@ class XiaomiMiracastInteropSourceTest {
     }
 
     @Test
-    fun groupFormationTriesEveryCommandDialectTheSupplicantMayHave() {
-        // Stock Android answers GROUP_FORMATION; a Realtek/SSV p2p port answers UNKNOWN COMMAND
-        // to it and only accepts P2P_GROUP_ADD. Hardcoding one dialect is exactly how a sink
-        // silently never becomes Group Owner, so each dialect is tried and the interface list
-        // is the verdict.
+    fun groupFormationUsesOnlyStandardSupplicantCommandSyntax() {
+        // P2P_GROUP_ADD accepts named options such as freq=; GROUP_FORMATION and positional
+        // interface/SSID/passphrase arguments are not valid wpa_supplicant commands.
         assertTrue(rootHelper.contains("GROUP_FORMATION_COMMANDS"))
-        assertTrue(rootHelper.contains("\"GROUP_FORMATION '%s' '%s'\""))
-        assertTrue(rootHelper.contains("P2P_GROUP_ADD"))
+        assertTrue(rootHelper.contains("\"P2P_GROUP_ADD freq=2412\""))
+        assertTrue(rootHelper.contains("\"P2P_GROUP_ADD freq=2437\""))
+        assertTrue(rootHelper.contains("\"P2P_GROUP_ADD freq=2462\""))
+        assertTrue(rootHelper.contains("\"P2P_GROUP_ADD\""))
+        assertFalse(rootHelper.contains("GROUP_FORMATION '%s' '%s'"))
         assertTrue(rootHelper.contains("for (template in GROUP_FORMATION_COMMANDS)"))
     }
 

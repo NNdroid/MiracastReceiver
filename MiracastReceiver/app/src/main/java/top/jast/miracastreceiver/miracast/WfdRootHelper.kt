@@ -185,6 +185,53 @@ object WfdRootHelper {
     @Volatile
     private var lastAdvertisementStatus = AdvertisementStatus(success = false)
 
+    // A successful JMGO system-UID framework advertisement is stopped symmetrically.
+    @Volatile private var lastFrameworkToken: String? = null
+    @Volatile private var lastFrameworkPort: Int = 7236
+
+    private fun readSystemProperty(key: String): String? = runCatching {
+        val sp = Class.forName("android.os.SystemProperties")
+        sp.getMethod("get", String::class.java).invoke(null, key) as? String
+    }.getOrNull()
+
+    /**
+     * Use the vendor system-UID executor when root is unavailable. This is deliberately
+     * device-specific: ordinary third-party apps still cannot bypass CONFIGURE_WIFI_DISPLAY.
+     */
+    private fun advertiseViaFramework(context: Context, controlPort: Int): Boolean {
+        if (!SystemExecClient.isInstalled(context)) return false
+        val apk = context.applicationInfo?.sourceDir ?: return false
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
+        val command = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+            "top.jast.miracastreceiver.miracast.WfdSystemMain $controlPort $token"
+        SystemExecClient.exec(context, command, 25_000L)
+        val result = readSystemProperty(resultProp)
+        val ok = result == "success"
+        if (ok) {
+            lastFrameworkToken = token
+            lastFrameworkPort = controlPort
+        }
+        Timber.i("WFD: JMGO system-UID framework advertisement %s (result=%s)", if (ok) "ok" else "failed", result)
+        return ok
+    }
+
+    private fun stopFrameworkAdvertisement(context: Context): Boolean {
+        val wasAdvertised = lastFrameworkToken != null
+        if (!wasAdvertised && !SystemExecClient.isInstalled(context)) return false
+        val apk = context.applicationInfo?.sourceDir ?: return false
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
+        val command = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+            "top.jast.miracastreceiver.miracast.WfdSystemMain $lastFrameworkPort $token disable"
+        SystemExecClient.exec(context, command, 25_000L)
+        val result = readSystemProperty(resultProp)
+        val ok = result == "success"
+        if (ok) lastFrameworkToken = null
+        Timber.i("WFD: JMGO system-UID framework stop %s (result=%s)", if (ok) "ok" else "failed", result)
+        return ok
+    }
+
     fun advertisementStatus(): AdvertisementStatus = lastAdvertisementStatus
 
     /**
@@ -439,6 +486,26 @@ object WfdRootHelper {
 
         return try {
             val appContext = context.applicationContext
+            if (!isRootAvailable()) {
+                if (!SystemExecClient.isInstalled(appContext)) {
+                    lastAdvertisementStatus = AdvertisementStatus(
+                        success = false,
+                        detail = "root unavailable and no supported JMGO system executor"
+                    )
+                    Timber.w("WFD: root unavailable; this ROM has no supported system-UID WFD executor")
+                    return false
+                }
+                val ok = advertiseViaFramework(appContext, controlPort)
+                lastSuccessfulAdvertiseAt = if (ok) SystemClock.elapsedRealtime() else 0L
+                lastAdvertisementStatus = AdvertisementStatus(
+                    success = ok,
+                    coreWfdConfigured = ok,
+                    verified = ok,
+                    detail = if (ok) "Primary Sink advertised through JMGO system-UID framework; RTSP $controlPort"
+                        else "JMGO system-UID framework advertisement failed"
+                )
+                return ok
+            }
             val binaryPath = helperBinary(appContext) ?: run {
                 lastAdvertisementStatus = AdvertisementStatus(
                     success = false,
@@ -1238,7 +1305,10 @@ object WfdRootHelper {
         lastGroupOwnerIntentConfigured = false
         groupOwnerIntentUnsupported = false
 
-        val binaryPath = helperBinary(context) ?: return false
+        val appContext = context.applicationContext
+        if (stopFrameworkAdvertisement(appContext)) return true
+        if (!isRootAvailable()) return false
+        val binaryPath = helperBinary(appContext) ?: return false
         var sent = false
         existingControlSockets().forEach { socketPath ->
             if (runAsRoot(
@@ -1614,7 +1684,12 @@ object WfdRootHelper {
     enum class AdvertiseResult { COMMAND_SENT, ROOT_UNAVAILABLE, HELPER_MISSING, SOCKET_UNAVAILABLE, COMMAND_FAILED }
 
     fun advertiseSinkResult(context: Context, controlPort: Int = 7236): AdvertiseResult {
-        if (!isRootAvailable()) return AdvertiseResult.ROOT_UNAVAILABLE
+        if (!isRootAvailable()) {
+            if (!SystemExecClient.isInstalled(context.applicationContext)) return AdvertiseResult.ROOT_UNAVAILABLE
+            return if (advertiseViaFramework(context.applicationContext, controlPort)) {
+                AdvertiseResult.COMMAND_SENT
+            } else AdvertiseResult.COMMAND_FAILED
+        }
         val binaryPath = helperBinary(context) ?: run {
             Timber.w("WFD: $BINARY_NAME unavailable (not extracted and not unpackable from APK)")
             return AdvertiseResult.HELPER_MISSING

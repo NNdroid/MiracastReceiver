@@ -156,6 +156,14 @@ class WifiDirectManager(
                 return false
             }
         if (wifi.isWifiEnabled) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            // Android 10+ blocks ordinary applications from toggling the Wi-Fi radio. Do not
+            // report a misleading enable attempt; the user must enable Wi-Fi in system settings.
+            RuntimeStateMiracast.report("WIFI_DISABLED_MANUAL_ENABLE_REQUIRED")
+            onStartupState?.invoke(StartupState.WIFI_DISABLED)
+            Timber.e("Wi-Fi is disabled; Android 10+ does not allow a normal app to enable it. Enable Wi-Fi in system settings.")
+            return false
+        }
         Timber.w("Wi-Fi is disabled, enabling it so Wi-Fi Direct can initialize for Miracast")
         val enabled = runCatching { wifi.setWifiEnabled(true) }.getOrDefault(false)
         RuntimeStateMiracast.report(if (enabled) "WIFI_ENABLED_BY_APP" else "WIFI_CANT_ENABLE")
@@ -667,12 +675,24 @@ class WifiDirectManager(
     }
 
     private fun refreshAdvertising() {
+        val p2p = p2pManager() ?: return
+        val ch = channel ?: return
         if (!isStarted) return
         mainHandler.postDelayed(advertisementRefreshRunnable, 30_000L)
         // The receiver is the Sink, not a peer-search client. Running discoverPeers while the
         // autonomous GO is listening competes for the same single radio and shortens the
-        // Source's discovery window. Re-advertise the WFD IE instead.
-        WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
+        // Source's discovery window. Refresh only while idle; never churn the supplicant during
+        // an active mirroring session.
+        runCatching {
+            p2p.requestGroupInfo(ch) { group ->
+                if (!isStarted || channel !== ch) return@requestGroupInfo
+                if (group == null || (group.isGroupOwner && group.clientList.isEmpty())) {
+                    WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
+                } else {
+                    Timber.d("Skipping WFD advertisement refresh while a P2P client is connected")
+                }
+            }
+        }.onFailure { Timber.w(it, "Unable to inspect P2P group before advertisement refresh") }
     }
     private fun registerReceiver() {
         if (receiver != null) return

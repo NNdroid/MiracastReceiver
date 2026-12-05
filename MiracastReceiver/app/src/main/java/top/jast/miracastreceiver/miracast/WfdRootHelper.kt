@@ -218,6 +218,10 @@ object WfdRootHelper {
 
     private fun stopFrameworkAdvertisement(context: Context): Boolean {
         val wasAdvertised = lastFrameworkToken != null
+        // If this process advertised through the root/supplicant path, keep teardown on that
+        // same path. A successful framework disable alone must not short-circuit clearing the
+        // supplicant IE that was injected by wfdctl.
+        if (!wasAdvertised && isRootAvailable()) return false
         if (!wasAdvertised && !SystemExecClient.isInstalled(context)) return false
         val apk = context.applicationInfo?.sourceDir ?: return false
         val token = System.nanoTime().toString()

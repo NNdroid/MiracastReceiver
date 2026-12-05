@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Looper
 import android.util.Log
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 以 uid 1000(system) 运行的入口：由 vendor 的 system 执行器通过 app_process 启动。
@@ -69,42 +71,56 @@ object WfdSystemMain {
             val method = runCatching { WifiP2pManager::class.java.getMethod("setWFDInfo", *signature) }
                 .getOrElse { WifiP2pManager::class.java.getMethod("setWfdInfo", *signature) }
 
-            // Report the actual asynchronous result, never a fixed sleep.
+            // Report the actual asynchronous result, never a fixed sleep. Keep the result local
+            // until disable cleanup has also completed; a successful setWFDInfo callback alone
+            // does not mean the old P2P advertisement/group has been removed.
             val latch = java.util.concurrent.CountDownLatch(1)
+            val wfdResult = AtomicReference("pending")
             val listener = object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    setProp(resultProp, "success")
+                    wfdResult.set("success")
                     latch.countDown()
                 }
 
                 override fun onFailure(reason: Int) {
-                    setProp(resultProp, "failure:$reason")
+                    wfdResult.set("failure:$reason")
                     latch.countDown()
                 }
             }
             method.invoke(mgr, channel, info, listener)
-            // Callback is delivered on the HandlerThread looper; the helper process can
-            // exit as soon as the result is known (or after the timeout).
-            val done = latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-            if (!done) setProp(resultProp, "timeout")
+            val wfdDone = latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            if (!wfdDone) wfdResult.set("timeout")
 
+            var cleanupOk = true
             if (disable) {
-                // Clearing the WFD info alone leaves the P2P group's probe responses
-                // advertising the sink; mirror WifiDirectManager.stop().
+                // Clearing WFD info alone leaves the P2P group's probe responses advertising
+                // the Sink. Both cleanup callbacks must succeed before reporting a successful stop.
                 val cleanup = java.util.concurrent.CountDownLatch(2)
+                val cleanupFailures = AtomicInteger(0)
                 val cleanupListener = object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        cleanup.countDown()
-                    }
-
+                    override fun onSuccess() = cleanup.countDown()
                     override fun onFailure(reason: Int) {
+                        cleanupFailures.incrementAndGet()
                         cleanup.countDown()
                     }
                 }
                 runCatching { mgr.clearLocalServices(channel, cleanupListener) }
+                    .onFailure { cleanupFailures.incrementAndGet(); cleanup.countDown(); Log.w(TAG, "clearLocalServices failed", it) }
                 runCatching { mgr.removeGroup(channel, cleanupListener) }
-                cleanup.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                    .onFailure { cleanupFailures.incrementAndGet(); cleanup.countDown(); Log.w(TAG, "removeGroup failed", it) }
+                val cleanupDone = cleanup.await(3, java.util.concurrent.TimeUnit.SECONDS)
+                cleanupOk = cleanupDone && cleanupFailures.get() == 0
+                if (!cleanupOk) Log.e(TAG, "WFD stop cleanup incomplete: completed=$cleanupDone failures=${cleanupFailures.get()}")
             }
+            val result = if (wfdDone && wfdResult.get() == "success" && cleanupOk) {
+                "success"
+            } else {
+                buildString {
+                    append(wfdResult.get())
+                    if (!cleanupOk) append(":cleanup_failed")
+                }
+            }
+            setProp(resultProp, result)
             runCatching { callbackThread.quitSafely() }
         } catch (t: Throwable) {
             setProp(resultProp, "error:${t.javaClass.simpleName}")

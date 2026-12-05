@@ -37,20 +37,21 @@ class MainActivity : AppCompatActivity() {
 
     private val wifiDirectPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            val nearbyGranted = Build.VERSION.SDK_INT < 33 ||
+            val permissionsGranted = if (Build.VERSION.SDK_INT >= 33) {
                 grants[Manifest.permission.NEARBY_WIFI_DEVICES] == true ||
-                ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) ==
                     PackageManager.PERMISSION_GRANTED
-            val locationGranted =
+            } else {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
                     PackageManager.PERMISSION_GRANTED ||
                     ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
                     PackageManager.PERMISSION_GRANTED
-            if (nearbyGranted && locationGranted) {
+            }
+            if (permissionsGranted) {
                 Timber.i("Wi-Fi Direct runtime permissions granted")
                 startCastService()
             } else {
-                Timber.w("Wi-Fi Direct runtime permissions denied: nearby=$nearbyGranted location=$locationGranted")
+                Timber.w("Wi-Fi Direct runtime permissions denied")
                 Toast.makeText(this, R.string.wifi_direct_permission_denied, Toast.LENGTH_LONG).show()
             }
         }
@@ -60,13 +61,9 @@ class MainActivity : AppCompatActivity() {
         private const val FOCUS_ANIMATION_MS = 90L
         private val WIFI_DIRECT_PERMISSIONS: Array<String>
             get() = if (Build.VERSION.SDK_INT >= 33) {
-                // `NEARBY_WIFI_DEVICES` alone covers the scan APIs but not the Wi-Fi service's
-                // broadcast gate, so a sink can be listed and still never see its group form.
-                arrayOf(
-                    Manifest.permission.NEARBY_WIFI_DEVICES,
-                    Manifest.permission.ACCESS_FINE_LOCATION,
-                    Manifest.permission.ACCESS_COARSE_LOCATION
-                )
+                // Wi-Fi Direct does not derive physical location; the manifest marks this
+                // permission neverForLocation so Android 13+ does not require a location grant.
+                arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
             } else {
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             }

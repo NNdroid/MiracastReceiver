@@ -410,11 +410,15 @@ class WifiDirectManager(
             })
         } catch (e: SecurityException) {
             sinkGroupAttempted = true
+            frameworkGroupFormationRetryAtMs = SystemClock.elapsedRealtime() + 30_000L
+            scheduleFrameworkGroupRetry(p2p, ch)
             RuntimeStateMiracast.report("SINK_GROUP_PERMISSION_DENIED")
             Timber.w("createGroup denied; grant NEARBY_WIFI_DEVICES so the sink can become Group Owner")
             scheduleFallbackGroupFormation()
         } catch (e: Exception) {
             sinkGroupAttempted = true
+            frameworkGroupFormationRetryAtMs = SystemClock.elapsedRealtime() + 30_000L
+            scheduleFrameworkGroupRetry(p2p, ch)
             RuntimeStateMiracast.report("SINK_GROUP_FAILED")
             Timber.w(e, "Unable to create the sink P2P group")
             scheduleFallbackGroupFormation()

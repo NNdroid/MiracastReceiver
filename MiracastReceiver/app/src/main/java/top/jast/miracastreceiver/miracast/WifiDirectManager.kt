@@ -344,23 +344,22 @@ class WifiDirectManager(
                     }
                 }
                 WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
-                startPeerDiscovery()
             }
         } catch (e: SecurityException) {
             Timber.w("Cannot inspect P2P topology; NEARBY_WIFI_DEVICES not granted on API 33+")
             RuntimeStateMiracast.report("P2P_PERMISSION_DENIED")
         } catch (e: Exception) {
             Timber.w(e, "Unable to inspect P2P topology")
-            startPeerDiscovery()
+            Timber.d("P2P group topology unavailable; waiting for the Source-side discovery")
         }
     }
 
     private fun createSinkGroup() {
         val p2p = p2pManager() ?: return
         val ch = channel ?: return
-        if (frameworkGroupFormationBroken) {
-            // Already proven dead for this process. The vendor stack owns group formation here,
-            // and the Source's own connect request is the thing that forms the group.
+        if (SystemClock.elapsedRealtime() < frameworkGroupFormationRetryAtMs) {
+            Timber.d("Skipping framework createGroup during failure cooldown")
+            scheduleFallbackGroupFormation()
             return
         }
         Timber.i("Creating the P2P group so this device acts as the Miracast sink Group Owner")
@@ -369,6 +368,7 @@ class WifiDirectManager(
                 override fun onSuccess() {
                     if (!isStarted) return
                     sinkGroupAttempted = true
+                    frameworkGroupFormationRetryAtMs = 0L
                     // The framework owns the group, so the keep-alive must not fight it.
                     WfdRootHelper.setKeepAliveGroupFormation(false)
                     Timber.i("Sink Group Owner formed; re-injecting the WFD IE into the G/O beacon")
@@ -382,7 +382,7 @@ class WifiDirectManager(
                         WifiP2pManager.BUSY -> mainHandler.postDelayed({ if (isStarted) createSinkGroup() }, 1_500L)
                         else -> {
                             sinkGroupAttempted = true
-                            frameworkGroupFormationBroken = true
+                            frameworkGroupFormationRetryAtMs = SystemClock.elapsedRealtime() + 30_000L
                             RuntimeStateMiracast.report("SINK_GROUP_FAILED_${reasonText(reason)}")
                             Timber.w(
                                 "Sink createGroup failed: ${reasonText(reason)}; the framework P2P " +
@@ -645,12 +645,6 @@ class WifiDirectManager(
         val p2p = p2pManager() ?: return
         val ch = channel ?: return
         if (!p2pPermissionsGranted()) return
-        if (frameworkGroupFormationBroken) {
-            // A sink is the party that gets discovered, so this is belt and braces anyway — and on
-            // the builds where createGroup() is refused, discoverPeers() is refused with the same
-            // ERROR and there is nothing left to be gained from asking.
-            return
-        }
         try {
             p2p.discoverPeers(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
@@ -684,38 +678,6 @@ class WifiDirectManager(
                 PackageManager.PERMISSION_GRANTED
     }
 
-    private fun requestP2pPermissions() {
-        if (Build.VERSION.SDK_INT < 23) return
-        // `NEARBY_WIFI_DEVICES` is enough for the scan APIs, but the Wi-Fi service also checks a
-        // location permission before it delivers P2P connection broadcasts. Ask for both: a sink
-        // holding only scan permission is listable to every source yet never sees its own group
-        // come up.
-        val requested = if (Build.VERSION.SDK_INT >= 33) {
-            arrayOf(
-                Manifest.permission.NEARBY_WIFI_DEVICES,
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        }
-        Timber.w("P2P scan permissions missing, requesting ${requested.joinToString()}")
-        // Context.requestPermissions is not in the compileSdk's android.jar, so invoke it the same
-        // way the hidden WFD setter below does. A non-Activity context can only surface the dialog
-        // while the app is in the foreground; otherwise the user grants it in Settings and the next
-        // start picks it up, since the whole scan path is retried on every prepareSink().
-        runCatching {
-            Context::class.java.getMethod(
-                "requestPermissions", Array<String>::class.java, Int::class.javaPrimitiveType!!
-            ).invoke(appContext, requested, 1001)
-        }.onFailure {
-            Timber.w(
-                it,
-                "P2P permissions not requestable from here; grant ${requested.joinToString()} " +
-                    "in Settings > Apps > Miracast Receiver > Nearby devices, then restart the receiver"
-            )
-        }
-    }
 
     // ─── Upstream periodic discovery refresh ────────────────────────────────────────────────────
     private fun schedulePeerDiscovery() {
@@ -724,27 +686,13 @@ class WifiDirectManager(
     }
 
     private fun refreshPeerDiscovery() {
-        val ch = channel ?: return
         if (!isStarted) return
-
-        // Android ends discovery on timeout or when a group is removed. Refresh while idle but
-        // never while a Source is attached to our group.
-        mainHandler.postDelayed(refreshDiscovery, 90_000L)
-        try {
-            p2pManager()?.requestGroupInfo(ch) { group ->
-                if (!isStarted || channel !== ch || group == null || !group.isGroupOwner ||
-                    group.clientList.isNotEmpty()) return@requestGroupInfo
-                try {
-                    p2pManager()?.discoverPeers(ch, emptyActionListener("periodic peer discovery"))
-                } catch (e: SecurityException) {
-                    Timber.w(e, "Wi-Fi Direct discovery permission required")
-                }
-            }
-        } catch (e: SecurityException) {
-            Timber.w(e, "Wi-Fi Direct group info permission required")
-        }
+        mainHandler.postDelayed(refreshDiscovery, 30_000L)
+        // The receiver is the Sink, not a peer-search client. Running discoverPeers while the
+        // autonomous GO is listening competes for the same single radio and shortens the
+        // Source's discovery window. Re-advertise the WFD IE instead.
+        WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
     }
-
     private fun registerReceiver() {
         if (receiver != null) return
         val filter = IntentFilter().apply {

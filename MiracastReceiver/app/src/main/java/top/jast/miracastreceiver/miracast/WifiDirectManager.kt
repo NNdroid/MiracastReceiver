@@ -14,6 +14,7 @@ import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import timber.log.Timber
 import java.lang.reflect.InvocationHandler
@@ -78,18 +79,9 @@ class WifiDirectManager(
     private var discoveryRetryCount = 0
     private var sinkGroupAttempted = false
 
-    /**
-     * The framework's P2P control surface answered once with a hard refusal. On vendor builds that
-     * ship a proprietary P2P engine the framework `WifiP2pManager` is a stub: `createGroup`,
-     * `discoverPeers`, `setDeviceName` and `addLocalService` all return ERROR immediately and will
-     * keep doing so for the lifetime of the process. The latch stops asking again, because each
-     * call is a round trip into the Wi-Fi service that shares state with the vendor P2P engine
-     * handling the Source's real connection request — and a stray `createGroup()` while that
-     * negotiation is in flight is exactly how a working connect attempt gets reset out from under
-     * it. Latched for good rather than backoff-timed, since the answer is deterministic.
-     */
+    /** Retry a refused framework group operation after a cooldown; vendor failures can be transient. */
     @Volatile
-    private var frameworkGroupFormationBroken = false
+    private var frameworkGroupFormationRetryAtMs = 0L
 
     private var p2pCapabilityLogged = false
 
@@ -117,6 +109,7 @@ class WifiDirectManager(
         isStarted = true
         onStartupState?.invoke(StartupState.STARTING)
         sinkGroupAttempted = false
+        frameworkGroupFormationRetryAtMs = 0L
         lastPollTopology = "no-group"
         WfdSourceHint.clear()
 
@@ -125,19 +118,29 @@ class WifiDirectManager(
             // Wi-Fi Direct has no radio while Wi-Fi is off, and an Ethernet-connected TV box ships
             // with Wi-Fi disabled by default. With the radio down there is no p2p-dev-* socket at
             // all, so the sink can advertise nothing and is invisible to every source.
-            if (!wifiEnabledOrEnable()) return@Thread
-            // requestPermissions is @MainThread, so the permission probe happens here and the
-            // actual request on the main handler.
-            val granted = p2pPermissionsGranted()
-            if (isStarted) {
-                // Root can grant the location permission the Wi-Fi service checks before delivering
-                // P2P connection broadcasts, which otherwise makes the sink listable but never
-                // connectable. Done here rather than at request time so a denied dialog still works
-                // as the fallback.
-                WfdRootHelper.grantWifiPermissions(appContext)
-                if (!p2pPermissionsGranted()) mainHandler.post { requestP2pPermissions() }
-                mainHandler.post { startFrameworkP2p(p2p) }
+            if (!wifiEnabledOrEnable()) {
+                isStarted = false
+                return@Thread
             }
+            // Root/Magisk may grant Wi-Fi permissions silently. Otherwise the Activity owns
+            // the runtime permission dialog; a Service/Application context cannot request it.
+            WfdRootHelper.grantWifiPermissions(appContext)
+            if (!p2pPermissionsGranted()) {
+                isStarted = false
+                mainHandler.post {
+                    if (p2pPermissionsGranted()) {
+                        // Covers the race where the Activity result arrives while the worker is
+                        // finishing its permission check.
+                        start()
+                    } else {
+                        onStartupState?.invoke(StartupState.PERMISSION_REQUIRED)
+                        RuntimeStateMiracast.report("P2P_PERMISSION_REQUIRED")
+                        Timber.w("P2P startup deferred: grant the requested Wi-Fi Direct permissions in the Activity")
+                    }
+                }
+                return@Thread
+            }
+            if (isStarted) mainHandler.post { startFrameworkP2p(p2p) }
         }, "wfd-prepare").apply { isDaemon = true }.start()
     }
 

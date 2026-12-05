@@ -721,6 +721,7 @@ class WifiDirectManager(
     private fun registerReceiver() {
         if (receiver != null) return
         val filter = IntentFilter().apply {
+            addAction(WifiManager.WIFI_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
@@ -729,10 +730,33 @@ class WifiDirectManager(
         receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
+                    WifiManager.WIFI_STATE_CHANGED_ACTION -> {
+                        val state = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+                        when (state) {
+                            WifiManager.WIFI_STATE_DISABLED, WifiManager.WIFI_STATE_DISABLING -> {
+                                sinkGroupAttempted = false
+                                announcedGroupKey = null
+                                announcedClients.clear()
+                                WfdSourceHint.clear()
+                                onStartupState?.invoke(StartupState.WIFI_DISABLED)
+                                Timber.w("Wi-Fi radio disabled; Miracast group recovery is paused")
+                            }
+                            WifiManager.WIFI_STATE_ENABLED -> if (isStarted && !isInitialStickyBroadcast) {
+                                sinkGroupAttempted = false
+                                Timber.i("Wi-Fi radio enabled; scheduling Miracast sink recovery")
+                                mainHandler.postDelayed({
+                                    if (isStarted) prepareSink()
+                                }, 2_000L)
+                            }
+                        }
+                    }
                     WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION -> {
                         val enabled = intent.getIntExtra(WifiP2pManager.EXTRA_WIFI_STATE, -1) == WifiP2pManager.WIFI_P2P_STATE_ENABLED
                         Timber.i("Wi-Fi P2P state: ${if (enabled) "ENABLED" else "DISABLED"}")
-                        if (!enabled) onStartupState?.invoke(StartupState.WIFI_DISABLED)
+                        if (!enabled) {
+                            sinkGroupAttempted = false
+                            onStartupState?.invoke(StartupState.WIFI_DISABLED)
+                        }
                         if (enabled && isStarted) {
                             sinkGroupAttempted = false
                             mainHandler.postDelayed({ if (isStarted) prepareSink() }, SINK_PREPARE_DELAY_MS)
@@ -803,10 +827,11 @@ class WifiDirectManager(
                     // A torn-down group will be formed again, so it must count as fresh a second time.
                     announcedGroupKey = null
                     announcedClients.clear()
+                    sinkGroupAttempted = false
                     onDeviceDisconnected?.invoke()
                     if (isStarted) {
                         WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
-                        if (!sinkGroupAttempted) ensureSinkGroup()
+                        mainHandler.postDelayed({ if (isStarted) ensureSinkGroup() }, 2_000L)
                     }
                 }
             }
@@ -860,9 +885,11 @@ class WifiDirectManager(
                                 "go=${info.groupOwnerAddress?.hostAddress ?: "-"}"
                         )
                         refreshConnectionState()
-                    } else if (!sinkGroupAttempted) {
-                        // No group yet is also a state worth detecting by poll: the sink owns
-                        // creating it, so do not wait for a broadcast about a group nobody made.
+                    } else {
+                        // A missing group after a previously healthy topology is a real teardown,
+                        // not just an initial empty state. Recreate it even when an earlier
+                        // createGroup call had succeeded.
+                        sinkGroupAttempted = false
                         ensureSinkGroup()
                     }
                 }

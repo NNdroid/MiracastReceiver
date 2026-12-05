@@ -114,16 +114,16 @@ object WfdRootHelper {
     }
 
     /**
-     * The command shapes a supplicant may accept for "form a group with us as Group Owner", tried
-     * in order: stock Android supplies `GROUP_FORMATION`, while a Realtek/SSV p2p port exposes
-     * `P2P_GROUP_ADD` instead and answers `UNKNOWN COMMAND` to the first. Guessing a single
-     * dialect is how a sink silently never becomes Group Owner, so every one is tried and the
-     * interface list is the verdict.
+     * Standard wpa_supplicant P2P_GROUP_ADD syntax accepts options such as freq=, not an
+     * interface name, SSID, or passphrase as positional arguments. Try the three globally
+     * recognized 2.4 GHz social channels first, then let the driver choose its default channel.
+     * The supplicant generates the group credentials and exposes them through P2P_GROUP_INFO.
      */
     private val GROUP_FORMATION_COMMANDS: List<String> = listOf(
-        "GROUP_FORMATION '%s' '%s'",
-        "P2P_GROUP_ADD p2p-wlan0-0 '%s' '%s'",
-        "P2P_GROUP_ADD wlan0 '%s' '%s'"
+        "P2P_GROUP_ADD freq=2412",
+        "P2P_GROUP_ADD freq=2437",
+        "P2P_GROUP_ADD freq=2462",
+        "P2P_GROUP_ADD"
     )
 
     /** `wfdctl` exit codes. See the header comment in wfdctl.c: "sent" is not "configured". */
@@ -1120,21 +1120,17 @@ object WfdRootHelper {
      * Form the P2P group through wpa_supplicant when the framework will not. The framework's
      * createGroup() is the normal path but fails outright on many vendor builds, and a Miracast sink
      * that never becomes the Group Owner has no group to carry its WFD beacon in, so a Source lists
-     * the device and then cannot complete the connection against it. GROUP_FORMATION creates the
-     * group with this device as owner; Sources then attach as P2P clients.
+     * the device and then cannot complete the connection against it. P2P_GROUP_ADD creates the
+     * group with this device as owner; the supplicant generates its SSID and passphrase.
      *
      * Idempotent by design: an existing group is left alone, because tearing it down would drop any
      * Source already attached to it.
      */
-    fun formSinkGroup(
-        context: Context,
-        ssid: String = SINK_GROUP_SSID,
-        passphrase: String = sinkGroupPassphrase
-    ): Boolean {
+    fun formSinkGroup(context: Context): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             val appContext = context.applicationContext
             Thread({
-                runCatching { formSinkGroup(appContext, ssid, passphrase) }
+                runCatching { formSinkGroup(appContext) }
                     .onFailure { Timber.w(it, "WFD: root group formation failed") }
             }, "wfd-group-formation").apply { isDaemon = true; start() }
             return false
@@ -1166,7 +1162,7 @@ object WfdRootHelper {
                 // An unconfirmed reply is worth retrying against the interface list, because the
                 // group may still have been created; the group interface is the proof, not the
                 // exit code.
-                val command = template.format(ssid, passphrase)
+                val command = template
                 val exit = runAsRoot("$binaryPath $socketPath \"$command\"").exitCode
                 Timber.d("WFD: $command via $socketPath exit=$exit")
                 if (exit == WFDCTL_OK || exit == WFDCTL_UNCONFIRMED) {

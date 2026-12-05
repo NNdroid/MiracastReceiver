@@ -7,6 +7,7 @@ import java.io.File
 
 class XiaomiMiracastInteropSourceTest {
     private val wifiDirect = File("src/main/java/top/jast/miracastreceiver/miracast/WifiDirectManager.kt").readText()
+    private val mainActivity = File("src/main/java/top/jast/miracastreceiver/ui/MainActivity.kt").readText()
     private val server = File("src/main/java/top/jast/miracastreceiver/miracast/WfdServer.kt").readText()
     private val session = File("src/main/java/top/jast/miracastreceiver/miracast/WfdSessionHandler.kt").readText()
     private val rootHelper = File("src/main/java/top/jast/miracastreceiver/miracast/WfdRootHelper.kt").readText()
@@ -365,10 +366,13 @@ class XiaomiMiracastInteropSourceTest {
     }
 
     @Test
-    fun p2pScanPermissionsAreCheckedBeforeGroupCreation() {
+    fun runtimeWifiDirectPermissionsAreRequestedByTheActivityBeforeServiceStartup() {
+        // Runtime permission dialogs belong to an Activity, never an Application/Service context.
         assertTrue(wifiDirect.contains("NEARBY_WIFI_DEVICES"))
         assertTrue(wifiDirect.contains("fun p2pPermissionsGranted()"))
-        assertTrue(wifiDirect.contains("requestP2pPermissions()"))
+        assertTrue(mainActivity.contains("registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions())"))
+        assertTrue(mainActivity.contains("wifiDirectPermissionLauncher.launch(WIFI_DIRECT_PERMISSIONS)"))
+        assertTrue(mainActivity.contains("Manifest.permission.NEARBY_WIFI_DEVICES"))
     }
 
     @Test
@@ -531,19 +535,15 @@ class XiaomiMiracastInteropSourceTest {
     }
 
     @Test
-    fun aRefusedCreateGroupIsLatchedSoTheFrameworkSurfaceIsNotPolledEveryTick() {
-        // On the reference TV box the framework WifiP2pManager is a stub: createGroup,
-        // discoverPeers, setDeviceName and addLocalService all return ERROR immediately and keep
-        // doing so forever. Each call is a round trip into the Wi-Fi service that shares state
-        // with the vendor P2P engine, and a stray createGroup() during the Source's own connect
-        // request is what resets that negotiation out from under it. One hard refusal is enough
-        // to know the answer, so asking again is only churn.
-        assertTrue(wifiDirect.contains("frameworkGroupFormationBroken"))
-        // The latch is set only on a hard refusal. BUSY is transient and still gets retried.
+    fun refusedFrameworkGroupCreationUsesCooldownAndCanRecover() {
+        // A hard refusal must not cause a createGroup call on every poll tick, but a permanent
+        // process-lifetime latch would also prevent recovery after Wi-Fi/P2P stack restarts.
+        assertTrue(wifiDirect.contains("frameworkGroupFormationRetryAtMs"))
+        assertTrue(wifiDirect.contains("SystemClock.elapsedRealtime() + 30_000L"))
+        assertTrue(wifiDirect.contains("Skipping framework createGroup during failure cooldown"))
         assertTrue(wifiDirect.contains("WifiP2pManager.BUSY ->"))
-        assertTrue(wifiDirect.contains("frameworkGroupFormationBroken = true"))
-        // And it is honoured before every framework P2P call that would otherwise be retried.
-        assertTrue(wifiDirect.contains("if (frameworkGroupFormationBroken)"))
+        assertTrue(wifiDirect.contains("frameworkGroupFormationRetryAtMs = 0L"))
+        assertFalse(wifiDirect.contains("frameworkGroupFormationBroken"))
     }
 
     @Test

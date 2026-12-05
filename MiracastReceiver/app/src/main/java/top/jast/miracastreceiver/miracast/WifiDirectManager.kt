@@ -391,6 +391,7 @@ class WifiDirectManager(
                         else -> {
                             sinkGroupAttempted = true
                             frameworkGroupFormationRetryAtMs = SystemClock.elapsedRealtime() + 30_000L
+                            scheduleFrameworkGroupRetry(p2p, ch)
                             RuntimeStateMiracast.report("SINK_GROUP_FAILED_${reasonText(reason)}")
                             Timber.w(
                                 "Sink createGroup failed: ${reasonText(reason)}; the framework P2P " +
@@ -418,6 +419,25 @@ class WifiDirectManager(
             Timber.w(e, "Unable to create the sink P2P group")
             scheduleFallbackGroupFormation()
         }
+    }
+
+    /**
+     * Re-check the topology after a hard framework failure. The Root fallback may have formed the
+     * group in the meantime; only retry createGroup when the framework still reports no group.
+     */
+    private fun scheduleFrameworkGroupRetry(p2p: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        val delayMs = (frameworkGroupFormationRetryAtMs - SystemClock.elapsedRealtime())
+            .coerceAtLeast(1_000L) + 500L
+        mainHandler.postDelayed({
+            if (!isStarted || channel !== ch) return@postDelayed
+            runCatching {
+                p2p.requestGroupInfo(ch) { group ->
+                    if (!isStarted || channel !== ch || group != null) return@requestGroupInfo
+                    sinkGroupAttempted = false
+                    createSinkGroup()
+                }
+            }.onFailure { Timber.w(it, "Unable to re-check P2P group before framework retry") }
+        }, delayMs)
     }
 
     /**

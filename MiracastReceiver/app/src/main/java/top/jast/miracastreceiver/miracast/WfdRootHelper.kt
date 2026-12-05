@@ -119,7 +119,7 @@ object WfdRootHelper {
      * recognized 2.4 GHz social channels first, then let the driver choose its default channel.
      * The supplicant generates the group credentials and exposes them through P2P_GROUP_INFO.
      */
-    private val GROUP_FORMATION_COMMANDS: List<String> = listOf(
+    internal val GROUP_FORMATION_COMMANDS: List<String> = listOf(
         "P2P_GROUP_ADD freq=2412",
         "P2P_GROUP_ADD freq=2437",
         "P2P_GROUP_ADD freq=2462",

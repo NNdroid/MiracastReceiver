@@ -37,9 +37,20 @@ class MainActivity : AppCompatActivity() {
 
     private val wifiDirectPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
-            if (grants.isNotEmpty() && grants.values.all { it }) {
+            val nearbyGranted = Build.VERSION.SDK_INT < 33 ||
+                grants[Manifest.permission.NEARBY_WIFI_DEVICES] == true ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) ==
+                    PackageManager.PERMISSION_GRANTED
+            val locationGranted =
+                ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                    PackageManager.PERMISSION_GRANTED ||
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                    PackageManager.PERMISSION_GRANTED
+            if (nearbyGranted && locationGranted) {
+                Timber.i("Wi-Fi Direct runtime permissions granted")
                 startCastService()
             } else {
+                Timber.w("Wi-Fi Direct runtime permissions denied: nearby=$nearbyGranted location=$locationGranted")
                 Toast.makeText(this, R.string.wifi_direct_permission_denied, Toast.LENGTH_LONG).show()
             }
         }

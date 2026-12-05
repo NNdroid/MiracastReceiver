@@ -294,6 +294,10 @@ class WifiDirectManager(
             mainHandler.post {
                 if (!isStarted) return@post
                 WfdRootHelper.startKeepAlive(appContext)
+                if (rootAdvertised && !isWfdConfigured) {
+                    isWfdConfigured = true
+                    onWfdConfigured?.invoke()
+                }
                 RuntimeStateMiracast.report(
                     "WFD_" + if (rootAdvertised && goIntent) "ADVERTISED"
                     else if (rootAdvertised) "ADVERTISED_GO_INTENT_MISSING"

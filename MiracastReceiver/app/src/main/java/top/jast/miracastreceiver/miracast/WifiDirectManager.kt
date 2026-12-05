@@ -76,7 +76,6 @@ class WifiDirectManager(
     private var receiver: BroadcastReceiver? = null
     private var isStarted = false
     private var frameworkStarted = false
-    private var discoveryRetryCount = 0
     private var sinkGroupAttempted = false
 
     /** Retry a refused framework group operation after a cooldown; vendor failures can be transient. */
@@ -86,7 +85,7 @@ class WifiDirectManager(
     private var p2pCapabilityLogged = false
 
     // ─── Upstream status/discovery surface, kept for the service layer ────────────────────────
-    private val refreshDiscovery = Runnable { refreshPeerDiscovery() }
+    private val refreshAdvertising = Runnable { refreshAdvertising() }
 
     enum class StartupState { STARTING, UNSUPPORTED, PERMISSION_REQUIRED, WIFI_DISABLED, FAILED }
     var onStartupState: ((StartupState) -> Unit)? = null
@@ -110,6 +109,7 @@ class WifiDirectManager(
         onStartupState?.invoke(StartupState.STARTING)
         sinkGroupAttempted = false
         frameworkGroupFormationRetryAtMs = 0L
+        isWfdConfigured = false
         lastPollTopology = "no-group"
         WfdSourceHint.clear()
 
@@ -569,7 +569,7 @@ class WifiDirectManager(
             // The freshly formed group's beacon does not carry the WFD element yet, so the
             // injection has to be forced. On an unchanged group this is pure supplicant churn.
             WfdRootHelper.refreshAdvertisingAsync(appContext, force = true)
-            schedulePeerDiscovery()
+            scheduleAdvertisingRefresh()
         }
 
         group.clientList.forEach { client ->
@@ -641,31 +641,6 @@ class WifiDirectManager(
         }
     }
 
-    private fun startPeerDiscovery() {
-        val p2p = p2pManager() ?: return
-        val ch = channel ?: return
-        if (!p2pPermissionsGranted()) return
-        try {
-            p2p.discoverPeers(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
-                    discoveryRetryCount = 0
-                    Timber.i("P2P peer discovery/listen cycle active")
-                }
-                override fun onFailure(reason: Int) {
-                    Timber.w("P2P discoverPeers failed: ${reasonText(reason)}")
-                    if (reason == WifiP2pManager.BUSY && discoveryRetryCount < 3 && isStarted) {
-                        discoveryRetryCount++
-                        mainHandler.postDelayed({ if (isStarted) startPeerDiscovery() }, 1_500L)
-                    }
-                }
-            })
-        } catch (e: SecurityException) {
-            Timber.w("P2P discoverPeers denied; NEARBY_WIFI_DEVICES not granted")
-        } catch (e: Exception) {
-            Timber.w(e, "Unable to start P2P discovery")
-        }
-    }
-
     private fun p2pPermissionsGranted(): Boolean {
         if (Build.VERSION.SDK_INT >= 33) {
             val nearbyGranted = ContextCompat.checkSelfPermission(
@@ -687,13 +662,13 @@ class WifiDirectManager(
 
     // ─── Upstream periodic discovery refresh ────────────────────────────────────────────────────
     private fun schedulePeerDiscovery() {
-        mainHandler.removeCallbacks(refreshDiscovery)
-        mainHandler.post(refreshDiscovery)
+        mainHandler.removeCallbacks(refreshAdvertising)
+        mainHandler.post(refreshAdvertising)
     }
 
-    private fun refreshPeerDiscovery() {
+    private fun refreshAdvertising() {
         if (!isStarted) return
-        mainHandler.postDelayed(refreshDiscovery, 30_000L)
+        mainHandler.postDelayed(refreshAdvertising, 30_000L)
         // The receiver is the Sink, not a peer-search client. Running discoverPeers while the
         // autonomous GO is listening competes for the same single radio and shortens the
         // Source's discovery window. Re-advertise the WFD IE instead.
@@ -860,8 +835,8 @@ class WifiDirectManager(
         if (!isStarted) return
         isStarted = false
         frameworkStarted = false
-        discoveryRetryCount = 0
         sinkGroupAttempted = false
+        isWfdConfigured = false
         mainHandler.removeCallbacksAndMessages(null)
         setMiracastMode(0, "DISABLED")
 

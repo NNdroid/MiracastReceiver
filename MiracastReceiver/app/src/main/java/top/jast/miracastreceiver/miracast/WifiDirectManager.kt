@@ -661,7 +661,7 @@ class WifiDirectManager(
 
 
     // ─── Upstream periodic discovery refresh ────────────────────────────────────────────────────
-    private fun schedulePeerDiscovery() {
+    private fun scheduleAdvertisingRefresh() {
         mainHandler.removeCallbacks(refreshAdvertising)
         mainHandler.post(refreshAdvertising)
     }

@@ -143,4 +143,17 @@ class WfdRootHelperTest {
         assertEquals(8000, WfdRootHelper.parsePeerControlPort("00063b111f400032"))
         assertNull(WfdRootHelper.parsePeerControlPort("WFD_SUBELEM_GET 0 -> (no value)\n"))
     }
+
+    @Test
+    fun `root group formation uses standard supplicant command syntax`() {
+        assertEquals(
+            listOf(
+                "P2P_GROUP_ADD freq=2412",
+                "P2P_GROUP_ADD freq=2437",
+                "P2P_GROUP_ADD freq=2462",
+                "P2P_GROUP_ADD"
+            ),
+            WfdRootHelper.GROUP_FORMATION_COMMANDS
+        )
+    }
 }

@@ -487,6 +487,16 @@ class CastReceiverService : Service() {
         }
 
         wifiDirectManager = WifiDirectManager(this, deviceName).apply {
+            onStartupState = { state ->
+                Timber.i("Miracast Wi-Fi Direct startup state: $state")
+                if (state == WifiDirectManager.StartupState.PERMISSION_REQUIRED) {
+                    RuntimeState.miracastAdvertisement = "P2P_PERMISSION_REQUIRED"
+                }
+            }
+            onWfdConfigured = {
+                RuntimeState.miracastAdvertisement = "WFD_ADVERTISED"
+                Timber.i("Miracast WFD sink information element configured")
+            }
             onGroupCreated = { group ->
                 Timber.i("Wi-Fi Direct group created for Miracast: ${group.networkName}")
             }

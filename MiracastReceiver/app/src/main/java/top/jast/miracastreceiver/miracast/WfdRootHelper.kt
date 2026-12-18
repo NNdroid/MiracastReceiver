@@ -114,16 +114,16 @@ object WfdRootHelper {
     }
 
     /**
-     * The command shapes a supplicant may accept for "form a group with us as Group Owner", tried
-     * in order: stock Android supplies `GROUP_FORMATION`, while a Realtek/SSV p2p port exposes
-     * `P2P_GROUP_ADD` instead and answers `UNKNOWN COMMAND` to the first. Guessing a single
-     * dialect is how a sink silently never becomes Group Owner, so every one is tried and the
-     * interface list is the verdict.
+     * Standard wpa_supplicant P2P_GROUP_ADD syntax accepts options such as freq=, not an
+     * interface name, SSID, or passphrase as positional arguments. Try the three globally
+     * recognized 2.4 GHz social channels first, then let the driver choose its default channel.
+     * The supplicant generates the group credentials and exposes them through P2P_GROUP_INFO.
      */
-    private val GROUP_FORMATION_COMMANDS: List<String> = listOf(
-        "GROUP_FORMATION '%s' '%s'",
-        "P2P_GROUP_ADD p2p-wlan0-0 '%s' '%s'",
-        "P2P_GROUP_ADD wlan0 '%s' '%s'"
+    internal val GROUP_FORMATION_COMMANDS: List<String> = listOf(
+        "P2P_GROUP_ADD freq=2412",
+        "P2P_GROUP_ADD freq=2437",
+        "P2P_GROUP_ADD freq=2462",
+        "P2P_GROUP_ADD"
     )
 
     /** `wfdctl` exit codes. See the header comment in wfdctl.c: "sent" is not "configured". */
@@ -184,6 +184,57 @@ object WfdRootHelper {
 
     @Volatile
     private var lastAdvertisementStatus = AdvertisementStatus(success = false)
+
+    // A successful JMGO system-UID framework advertisement is stopped symmetrically.
+    @Volatile private var lastFrameworkToken: String? = null
+    @Volatile private var lastFrameworkPort: Int = 7236
+
+    private fun readSystemProperty(key: String): String? = runCatching {
+        val sp = Class.forName("android.os.SystemProperties")
+        sp.getMethod("get", String::class.java).invoke(null, key) as? String
+    }.getOrNull()
+
+    /**
+     * Use the vendor system-UID executor when root is unavailable. This is deliberately
+     * device-specific: ordinary third-party apps still cannot bypass CONFIGURE_WIFI_DISPLAY.
+     */
+    private fun advertiseViaFramework(context: Context, controlPort: Int): Boolean {
+        if (!SystemExecClient.isInstalled(context)) return false
+        val apk = context.applicationInfo?.sourceDir ?: return false
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
+        val command = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+            "top.jast.miracastreceiver.miracast.WfdSystemMain $controlPort $token"
+        SystemExecClient.exec(context, command, 25_000L)
+        val result = readSystemProperty(resultProp)
+        val ok = result == "success"
+        if (ok) {
+            lastFrameworkToken = token
+            lastFrameworkPort = controlPort
+        }
+        Timber.i("WFD: JMGO system-UID framework advertisement %s (result=%s)", if (ok) "ok" else "failed", result)
+        return ok
+    }
+
+    private fun stopFrameworkAdvertisement(context: Context): Boolean {
+        val wasAdvertised = lastFrameworkToken != null
+        // If this process advertised through the root/supplicant path, keep teardown on that
+        // same path. A successful framework disable alone must not short-circuit clearing the
+        // supplicant IE that was injected by wfdctl.
+        if (!wasAdvertised && isRootAvailable()) return false
+        if (!wasAdvertised && !SystemExecClient.isInstalled(context)) return false
+        val apk = context.applicationInfo?.sourceDir ?: return false
+        val token = System.nanoTime().toString()
+        val resultProp = "debug.jmgo.wfd.framework.$token"
+        val command = "/system/bin/app_process -Djava.class.path=$apk /system/bin " +
+            "top.jast.miracastreceiver.miracast.WfdSystemMain $lastFrameworkPort $token disable"
+        SystemExecClient.exec(context, command, 25_000L)
+        val result = readSystemProperty(resultProp)
+        val ok = result == "success"
+        if (ok) lastFrameworkToken = null
+        Timber.i("WFD: JMGO system-UID framework stop %s (result=%s)", if (ok) "ok" else "failed", result)
+        return ok
+    }
 
     fun advertisementStatus(): AdvertisementStatus = lastAdvertisementStatus
 
@@ -439,6 +490,26 @@ object WfdRootHelper {
 
         return try {
             val appContext = context.applicationContext
+            if (!isRootAvailable()) {
+                if (!SystemExecClient.isInstalled(appContext)) {
+                    lastAdvertisementStatus = AdvertisementStatus(
+                        success = false,
+                        detail = "root unavailable and no supported JMGO system executor"
+                    )
+                    Timber.w("WFD: root unavailable; this ROM has no supported system-UID WFD executor")
+                    return false
+                }
+                val ok = advertiseViaFramework(appContext, controlPort)
+                lastSuccessfulAdvertiseAt = if (ok) SystemClock.elapsedRealtime() else 0L
+                lastAdvertisementStatus = AdvertisementStatus(
+                    success = ok,
+                    coreWfdConfigured = ok,
+                    verified = ok,
+                    detail = if (ok) "Primary Sink advertised through JMGO system-UID framework; RTSP $controlPort"
+                        else "JMGO system-UID framework advertisement failed"
+                )
+                return ok
+            }
             val binaryPath = helperBinary(appContext) ?: run {
                 lastAdvertisementStatus = AdvertisementStatus(
                     success = false,
@@ -1120,21 +1191,17 @@ object WfdRootHelper {
      * Form the P2P group through wpa_supplicant when the framework will not. The framework's
      * createGroup() is the normal path but fails outright on many vendor builds, and a Miracast sink
      * that never becomes the Group Owner has no group to carry its WFD beacon in, so a Source lists
-     * the device and then cannot complete the connection against it. GROUP_FORMATION creates the
-     * group with this device as owner; Sources then attach as P2P clients.
+     * the device and then cannot complete the connection against it. P2P_GROUP_ADD creates the
+     * group with this device as owner; the supplicant generates its SSID and passphrase.
      *
      * Idempotent by design: an existing group is left alone, because tearing it down would drop any
      * Source already attached to it.
      */
-    fun formSinkGroup(
-        context: Context,
-        ssid: String = SINK_GROUP_SSID,
-        passphrase: String = sinkGroupPassphrase
-    ): Boolean {
+    fun formSinkGroup(context: Context): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             val appContext = context.applicationContext
             Thread({
-                runCatching { formSinkGroup(appContext, ssid, passphrase) }
+                runCatching { formSinkGroup(appContext) }
                     .onFailure { Timber.w(it, "WFD: root group formation failed") }
             }, "wfd-group-formation").apply { isDaemon = true; start() }
             return false
@@ -1166,7 +1233,7 @@ object WfdRootHelper {
                 // An unconfirmed reply is worth retrying against the interface list, because the
                 // group may still have been created; the group interface is the proof, not the
                 // exit code.
-                val command = template.format(ssid, passphrase)
+                val command = template
                 val exit = runAsRoot("$binaryPath $socketPath \"$command\"").exitCode
                 Timber.d("WFD: $command via $socketPath exit=$exit")
                 if (exit == WFDCTL_OK || exit == WFDCTL_UNCONFIRMED) {
@@ -1242,7 +1309,10 @@ object WfdRootHelper {
         lastGroupOwnerIntentConfigured = false
         groupOwnerIntentUnsupported = false
 
-        val binaryPath = helperBinary(context) ?: return false
+        val appContext = context.applicationContext
+        if (stopFrameworkAdvertisement(appContext)) return true
+        if (!isRootAvailable()) return false
+        val binaryPath = helperBinary(appContext) ?: return false
         var sent = false
         existingControlSockets().forEach { socketPath ->
             if (runAsRoot(
@@ -1618,7 +1688,12 @@ object WfdRootHelper {
     enum class AdvertiseResult { COMMAND_SENT, ROOT_UNAVAILABLE, HELPER_MISSING, SOCKET_UNAVAILABLE, COMMAND_FAILED }
 
     fun advertiseSinkResult(context: Context, controlPort: Int = 7236): AdvertiseResult {
-        if (!isRootAvailable()) return AdvertiseResult.ROOT_UNAVAILABLE
+        if (!isRootAvailable()) {
+            if (!SystemExecClient.isInstalled(context.applicationContext)) return AdvertiseResult.ROOT_UNAVAILABLE
+            return if (advertiseViaFramework(context.applicationContext, controlPort)) {
+                AdvertiseResult.COMMAND_SENT
+            } else AdvertiseResult.COMMAND_FAILED
+        }
         val binaryPath = helperBinary(context) ?: run {
             Timber.w("WFD: $BINARY_NAME unavailable (not extracted and not unpackable from APK)")
             return AdvertiseResult.HELPER_MISSING
